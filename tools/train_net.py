@@ -12,6 +12,7 @@ from detectron2.structures import Boxes, Instances
 import detectron2.modeling.backbone.wide_resnet
 import detectron2.modeling.backbone.efficientnet_fpn
 import detectron2.modeling.backbone.efficientnet_b7_fpn
+from detectron2.modeling.backbone import vit_backbone
 import matplotlib.pyplot as plt
 import torch.multiprocessing as mp
 import os
@@ -62,70 +63,142 @@ _DATASETS = {
     },
 }
 
-category_id_to_name = {0: "_", 1: "person", 2: "bicycle", 3: "car", 4: "motorcycle", 5: "bus", 6: "truck"}
+# category_id_to_name = {0: "_", 1: "person", 2: "bicycle", 3: "car", 4: "motorcycle", 5: "bus", 6: "truck"}
+category_id_to_name = {
+    0: "bicycle",
+    1: "car",
+    2: "motorcycle",
+    3: "bus",
+    4: "person",
+    5: "truck",
+}
 
 def register_datasets():
     for dataset_name, dataset_info in _DATASETS.items():
         # Register the dataset
-        DatasetCatalog.register(dataset_name, lambda dataset_info=dataset_info: load_coco_json(dataset_info['ann_file'], dataset_info['img_dir']))
-        # Set the metadata for the dataset (e.g., class names)
+        DatasetCatalog.register(dataset_name, lambda dataset_info=dataset_info: load_coco_json(dataset_info['ann_file'], dataset_info['img_dir'], dataset_name=dataset_name))
         MetadataCatalog.get(dataset_name).set(thing_classes=list(category_id_to_name.values()))
 
-DatasetCatalog.clear()  
-MetadataCatalog.clear() 
+# Make sure these lines are called correctly before training starts
+DatasetCatalog.clear()
+MetadataCatalog.clear()
 register_datasets()
 
 def add_proposal_cfg(cfg):
-    cfg.DATASETS.PROPOSAL_FILES_TRAIN = ("/clusterlivenfs/gnmp/RRPN/data/nucoco/proposals/proposals_train.pkl", )
-    cfg.DATASETS.PROPOSAL_FILES_TEST = ("/clusterlivenfs/gnmp/RRPN/data/nucoco/proposals/proposals_val.pkl", )
+    train_proposals = os.environ.get(
+        "RRPN_TRAIN_PROPOSALS",
+        os.path.join(root_dir, "data/nucoco/proposals/rfdetr/proposals_train.pkl"),
+    )
+    val_proposals = os.environ.get(
+        "RRPN_VAL_PROPOSALS",
+        os.path.join(root_dir, "data/nucoco/proposals/rfdetr/proposals_val.pkl"),
+    )
+    cfg.DATASETS.PROPOSAL_FILES_TRAIN = (train_proposals,)
+    cfg.DATASETS.PROPOSAL_FILES_TEST = (val_proposals,)
+
+import torch.nn.functional as F
+from detectron2.structures import Boxes, Instances
 
 class RadarDatasetMapper(DatasetMapper):
-    def __init__(self, cfg, is_train=True, proposal_files=None, device=None):
+    def __init__(self, cfg, is_train=True, proposal_files=None): # Removed device
         super().__init__(cfg, is_train)
         self.proposal_files = proposal_files
-        self.device = device 
-        with open(self.proposal_files[0], 'rb') as f:
-            self.proposals = pickle.load(f)
-        
-        self.proposal_ids = set(self.proposals['ids'])
-        self.id_to_index = {img_id: idx for idx, img_id in enumerate(self.proposals['ids'])}
+        self.patch_size = 16 # Or cfg.MODEL.VIT.PATCH_SIZE
+
+        if self.proposal_files:
+            with open(self.proposal_files[0], 'rb') as f:
+                self.proposals_data = pickle.load(f)
+            self.proposal_image_ids = set(self.proposals_data['ids'])
+            self.proposal_id_to_idx = {img_id: idx for idx, img_id in enumerate(self.proposals_data['ids'])}
+        else:
+            self.proposals_data = None
+            self.proposal_image_ids = set()
+            self.proposal_id_to_idx = {}
 
     def __call__(self, dataset_dict):
-        dataset_dict = super().__call__(dataset_dict)
-        image_id = dataset_dict["image_id"]
-        if image_id in self.proposal_ids:
-            idx = self.id_to_index[image_id]
-            proposals = self.proposals['boxes'][idx]  # This should be a numpy array of shape [N, 4]
-            scores = self.proposals['scores'][idx]     # This should be a corresponding numpy array of shape [N]
+        # dataset_dict initially contains raw data (filename, annotations, height, width)
+        # super().__call__(dataset_dict) applies augmentations and loads image into "image" tensor
+        # and creates "instances"
+        original_height = dataset_dict["height"]
+        original_width = dataset_dict["width"]
 
-            if np.isnan(proposals).any() or np.isinf(proposals).any():
-                print(f"Proposals for image_id {image_id} contain NaN or Inf values")
-                print(f"Proposals: {proposals}")
+        # Apply default D2 augmentations (resizing, flipping, etc.)
+        # This will load the image into dataset_dict["image"] as a tensor
+        # and create dataset_dict["instances"] with gt boxes relative to the *augmented* (but unpadded) image
+        dataset_dict = super().__call__(dataset_dict)
+
+        # --- PADDING ---
+        image_tensor = dataset_dict["image"] # This is a torch tensor C x H_aug x W_aug
+        _C, H_aug, W_aug = image_tensor.shape
+
+        pad_h = (self.patch_size - H_aug % self.patch_size) % self.patch_size
+        pad_w = (self.patch_size - W_aug % self.patch_size) % self.patch_size
+
+        if pad_h > 0 or pad_w > 0:
+            image_tensor = F.pad(image_tensor, (0, pad_w, 0, pad_h), mode="constant", value=0)
+            dataset_dict["image"] = image_tensor
+            # Update the height and width keys in dataset_dict for general info
+            # These are often used by various parts of D2 if present.
+            dataset_dict["height"] = image_tensor.shape[1]
+            dataset_dict["width"] = image_tensor.shape[2]
+
+            # DO NOT try to set dataset_dict["instances"].image_size = ... here
+            # The ground truth boxes in "instances" are already absolute coordinates
+            # with respect to the augmented image (H_aug, W_aug).
+            # Padding at bottom-right doesn't change these absolute coordinates.
+            # The model will receive the padded image.
+            # If any part of the Instances object itself needs to know the *final* image size
+            # for its internal operations, that's a more complex issue, but usually
+            # the model operates on the image tensor and RoIs extracted from it.
+
+        # --- PROPOSAL LOADING ---
+        # The image_shape for the proposal Instances object should be the *final, padded* image shape.
+        final_image_shape_CHW = dataset_dict["image"].shape # C x H_padded x W_padded
+        final_image_shape_HW = final_image_shape_CHW[1:]    # H_padded x W_padded
+
+        image_id = dataset_dict["image_id"]
+        if self.proposals_data and image_id in self.proposal_image_ids:
+            idx = self.proposal_id_to_idx[image_id]
+            proposal_boxes_np = self.proposals_data['boxes'][idx]
+            proposal_scores_np = self.proposals_data['scores'][idx]
+
+            if np.isnan(proposal_boxes_np).any() or np.isinf(proposal_boxes_np).any():
                 raise ValueError(f"Proposals contain NaN or Inf for image_id {image_id}")
 
-            # Convert proposals to a format Detectron2 expects
-            dataset_dict["proposals"] = {
-                "boxes": torch.tensor(proposals, dtype=torch.float32).to(self.device),
-                "objectness_logits": torch.tensor(scores, dtype=torch.float32).to(self.device)
-            }
-            dataset_dict['proposals'] = Instances(dataset_dict['image'].shape[1:], proposal_boxes=Boxes(dataset_dict['proposals']['boxes']), objectness_logits=dataset_dict['proposals']['objectness_logits'])
+            proposals_obj = Instances(final_image_shape_HW) # Use final padded shape
+            proposals_obj.proposal_boxes = Boxes(torch.as_tensor(proposal_boxes_np, dtype=torch.float32))
+            proposals_obj.objectness_logits = torch.as_tensor(proposal_scores_np, dtype=torch.float32)
+            dataset_dict["proposals"] = proposals_obj
+        elif self.proposals_data:
+            # print(f"WARNING: No proposals found for image_id {image_id}. Using empty proposals.")
+            proposals_obj = Instances(final_image_shape_HW) # Use final padded shape
+            proposals_obj.proposal_boxes = Boxes(torch.empty((0, 4), dtype=torch.float32))
+            proposals_obj.objectness_logits = torch.empty((0,), dtype=torch.float32)
+            dataset_dict["proposals"] = proposals_obj
 
-        else:
-            print(f"No proposals found for image_id {image_id}")
-            raise ValueError(f"No proposals found for image_id {image_id}")
+        # The "instances" object (ground truth) created by super().__call__()
+        # was initialized with the image_size BEFORE padding.
+        # For most use cases (like loss calculation), this is fine because gt_boxes are absolute.
+        # If a specific part of your pipeline strictly needs the gt Instances.image_size
+        # to reflect the padded size, you might need to recreate it or find a D2 utility
+        # to update it safely. However, usually this is not necessary.
 
         return dataset_dict
 
-train_proposals_path = ("/clusterlivenfs/gnmp/RRPN/data/nucoco/proposals/proposals_train.pkl", )
-val_proposals_path = ("/clusterlivenfs/gnmp/RRPN/data/nucoco/proposals/proposals_val.pkl", )
+train_proposals_path = (
+    os.environ.get("RRPN_TRAIN_PROPOSALS", os.path.join(root_dir, "data/nucoco/proposals/rfdetr/proposals_train.pkl")),
+)
+val_proposals_path = (
+    os.environ.get("RRPN_VAL_PROPOSALS", os.path.join(root_dir, "data/nucoco/proposals/rfdetr/proposals_val.pkl")),
+)
 
 class CustomTrainer(DefaultTrainer):
     def __init__(self, cfg, debug=False, debug_interval=50):
         super().__init__(cfg)
         self.debug = debug
         self.debug_dir = os.path.join(cfg.OUTPUT_DIR, "debug_data")
-        self.debug_interval = debug_interval  
-        self.iteration_count = 0  
+        self.debug_interval = debug_interval
+        self.iteration_count = 0
         if self.debug:
             os.makedirs(self.debug_dir, exist_ok=True)
             self.metadata = MetadataCatalog.get(cfg.DATASETS.TRAIN[0])
@@ -134,13 +207,20 @@ class CustomTrainer(DefaultTrainer):
     def build_train_loader(cls, cfg):
         proposal_files_train = cfg.DATASETS.PROPOSAL_FILES_TRAIN
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        mapper = RadarDatasetMapper(cfg, is_train=True, proposal_files=proposal_files_train, device=device)
-        return build_detection_train_loader(cfg, mapper=mapper, num_workers=1)
+        mapper = RadarDatasetMapper(cfg, is_train=True, proposal_files=proposal_files_train)
+        return build_detection_train_loader(cfg, mapper=mapper, num_workers=cfg.DATALOADER.NUM_WORKERS
+        )
+
+    @classmethod
+    def build_test_loader(cls, cfg, dataset_name):
+        proposal_files_test = cfg.DATASETS.PROPOSAL_FILES_TEST
+        mapper = RadarDatasetMapper(cfg, is_train=False, proposal_files=proposal_files_test)
+        return build_detection_test_loader(cfg, dataset_name, mapper=mapper, num_workers=cfg.DATALOADER.NUM_WORKERS)
 
     @classmethod
     def build_evaluator(cls, cfg, dataset_name):
         output_folder = os.path.join(cfg.OUTPUT_DIR, "inference")
-        return COCOEvaluator(dataset_name, cfg, True, output_folder)
+        return COCOEvaluator(dataset_name, output_dir=output_folder)
 
     def run_step(self):
         assert self.model.training, "[CustomTrainer] model was changed to eval mode!"
@@ -183,19 +263,19 @@ class CustomTrainer(DefaultTrainer):
         storage.put_scalars(**metrics_dict, smoothing_hint=False)
 
     def _save_debug_info(self, data, limit_per_batch=2):
-        saved_count = 0  
+        saved_count = 0
 
         for i, batch in enumerate(data):
             if saved_count >= limit_per_batch:
-                break  
+                break
 
             image_id = batch["image_id"]
-            image = batch["image"].permute(1, 2, 0).cpu().numpy()  
-            image = (image - image.min()) / (image.max() - image.min())  
-            image = (image * 255).astype(np.uint8)  
-            
+            image = batch["image"].permute(1, 2, 0).cpu().numpy()
+            image = (image - image.min()) / (image.max() - image.min())
+            image = (image * 255).astype(np.uint8)
+
             image = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
-            
+
             image_folder = os.path.join(self.debug_dir, f"image_{image_id}_{i}")
             os.makedirs(image_folder, exist_ok=True)
 
@@ -232,18 +312,18 @@ class CustomTrainer(DefaultTrainer):
 
                 if isinstance(proposals_boxes, torch.Tensor):
                     proposals_boxes = proposals_boxes.cpu().numpy()
-                
+
                 if isinstance(proposals_scores, torch.Tensor):
                     proposals_scores = proposals_scores.cpu().numpy()
 
                 for box, score in zip(proposals_boxes, proposals_scores):
                     x0, y0, x1, y1 = box.astype(int)
-                    color = (255, 0, 0)  
+                    color = (255, 0, 0)
                     cv2.rectangle(image, (x0, y0), (x1, y1), color, 2)
                     cv2.putText(image, f"{score:.2f}", (x0, y0 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.9, color, 2)
 
                 proposals_image_file = os.path.join(image_folder, "proposals_image.png")
-                cv2.imwrite(proposals_image_file, image)    
+                cv2.imwrite(proposals_image_file, image)
 
                 proposals_data = {
                     "image_id": image_id,
@@ -256,7 +336,7 @@ class CustomTrainer(DefaultTrainer):
 
             saved_count += 1
 
-def setup(args):    
+def setup(args):
     cfg = get_cfg()
     add_proposal_cfg(cfg)
     cfg.set_new_allowed(True)
@@ -270,68 +350,67 @@ def objective(trial):
     add_proposal_cfg(cfg)
     cfg.set_new_allowed(True)
     cfg.merge_from_file(args.config_file)
-    
+
     cfg.SOLVER.BASE_LR = trial.suggest_loguniform("base_lr", 1e-5, 1e-3)
     cfg.SOLVER.WEIGHT_DECAY = trial.suggest_loguniform("weight_decay", 1e-6, 1e-2)
     cfg.SOLVER.WEIGHT_DECAY_NORM = trial.suggest_loguniform("weight_decay_norm", 1e-6, 1e-3)
-    
+
     cfg.SOLVER.MOMENTUM = trial.suggest_float("momentum", 0.8, 0.99)
 
-    cfg.SOLVER.SCHEDULER_STEPS = cfg.SOLVER.STEPS  
-    
+    cfg.SOLVER.SCHEDULER_STEPS = cfg.SOLVER.STEPS
+
     cfg.SOLVER.LR_SCHEDULER_NAME = trial.suggest_categorical("lr_scheduler_name", ["WarmupMultiStepLR", "WarmupCosineLR"])
     cfg.SOLVER.WARMUP_FACTOR = trial.suggest_float("warmup_factor", 1e-4, 1e-1, log=True)
     cfg.SOLVER.WARMUP_ITERS = trial.suggest_int("warmup_iters", 100, 2000, step=100)
     cfg.SOLVER.WARMUP_METHOD = trial.suggest_categorical("warmup_method", ["linear", "constant"])
-    
+
     clip_grad_enabled = trial.suggest_categorical("clip_grad_enabled", [True, False])
     cfg.SOLVER.CLIP_GRADIENTS.ENABLED = clip_grad_enabled
     if clip_grad_enabled:
         cfg.SOLVER.CLIP_GRADIENTS.CLIP_VALUE = trial.suggest_float("clip_value", 0.1, 10.0, log=True)
     else:
         cfg.SOLVER.CLIP_GRADIENTS.CLIP_VALUE = 1.0
-    
+
     cfg.SOLVER.OPTIMIZER = trial.suggest_categorical("optimizer", ["SGD", "AdamW"])
-    
+
     cfg.SOLVER.GAMMA = trial.suggest_float("gamma", 0.05, 0.5)
-    
+
     cfg.MODEL.BACKBONE.FREEZE_AT = trial.suggest_categorical("freeze_at", [0, 2, 4])
-    
+
     cfg.DATASETS.TRAIN = ("nucoco_train",)
     cfg.DATASETS.TEST = ("nucoco_val",)
     cfg.DATALOADER.NUM_WORKERS = 4
-    
+
     cfg.OUTPUT_DIR = f"./output_trial_{trial.number}"
-    
+
     trainer = CustomTrainer(cfg)
     trainer.resume_or_load(resume=False)
-    
+
     try:
         trainer.train()
         evaluator = COCOEvaluator("nucoco_val", cfg, False, output_dir=cfg.OUTPUT_DIR)
         val_loader = build_detection_test_loader(cfg, "nucoco_val")
         eval_results = inference_on_dataset(trainer.model, val_loader, evaluator)
         print(f"Trial {trial.number}, {eval_results}")
-        
+
         return eval_results["bbox"]["AP"]
-    
+
     except Exception as e:
         print(f"Error during training: {e}")
         return float("nan")
-    
+
 def main_with_optuna(args):
     storage = "sqlite:///optuna_study.db"
-    
+
     study = optuna.create_study(direction="maximize", study_name="detectron_hpo", storage=storage, load_if_exists=True)
-    
+
     study.optimize(objective, n_trials=15)
-    
+
     print("Best Trial:")
     print(study.best_trial)
 
 def main(args):
     cfg = setup(args)
-    
     debug = args.debug
 
     trainer = CustomTrainer(cfg, debug=debug)

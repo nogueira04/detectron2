@@ -1,0 +1,50 @@
+MODEL:
+  META_ARCHITECTURE: "GeneralizedRCNN"
+  PIXEL_STD: [57.375, 57.120, 58.395]
+  BACKBONE:
+    NAME: "ViTSimpleFPN"
+  VIT:
+    NAME: "vit_base_patch16_224"
+    PRETRAINED: True
+  FPN:
+    OUT_CHANNELS: 256
+    NORM: "GN"
+  ANCHOR_GENERATOR:
+    SIZES: [[32], [64], [128], [256]]
+    ASPECT_RATIOS: [[0.5, 1.0, 2.0]]
+  RPN:
+    IN_FEATURES: ["p2", "p3", "p4", "p5"] # 4 levels
+  ROI_HEADS:
+    NAME: "StandardROIHeads"
+    IN_FEATURES: ["p2", "p3", "p4", "p5"] # 4 levels
+    NUM_CLASSES: 6
+  ROI_BOX_HEAD:
+    NAME: "FastRCNNConvFCHead" # Specify the box head type
+    NUM_FC: 2                 # Number of fully-connected layers in the head
+    POOLER_RESOLUTION: 7      # Resolution of RoIAlign/RoIPool
+
+SOLVER:
+  STEPS: (10000, 25000)      # Adjusted learning rate decay steps to smooth transitions
+  MAX_ITER: 50000           # Slightly increased maximum iterations for more gradual training
+  BASE_LR: 0.0008825170673330199           # Lowered base learning rate for more stable gradient updates
+  WEIGHT_DECAY: 7.47537612951795e-05       # Increased weight decay to prevent overfitting and reduce variability
+  LR_SCHEDULER_NAME: "WarmupCosineLR"  # Smoother learning rate schedule with cosine annealing
+  WARMUP_FACTOR: 0.001       # Factor for gradual warmup
+  WARMUP_ITERS: 1000         # Number of warmup iterations
+  WARMUP_METHOD: "linear"    # Linear warmup for smoother transition to base learning rate
+  CLIP_GRADIENTS:
+    ENABLED: True
+    CLIP_VALUE: 1.0          # Gradient clipping to stabilize gradient updates
+  IMS_PER_BATCH: 1          # Adjust batch size if needed (depends on your GPU memory)
+  OPTIMIZER: "AdamW"         # AdamW optimizer for more stable learning
+  MOMENTUM: 0.9882741500174196              # Only used if switching back to SGD
+  WEIGHT_DECAY_NORM: 0.0001  # Optional additional regularization for norm layers
+  GAMMA: 0.1                 # Factor for reducing the learning rate at STEPS
+  SCHEDULER_STEPS: (50000, 75000)  # Ensure scheduler aligns with learning rate steps
+
+DATASETS:
+  TRAIN: ("nucoco_train",)
+  TEST: ("nucoco_val",)
+
+TEST:
+  EVAL_PERIOD: 2500

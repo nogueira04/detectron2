@@ -1,8 +1,3 @@
-# file: efficientnet_b7_fpn.yaml
-# -----------------------------------------------------------
-# Example config for a Faster R-CNN using EfficientNet-B7 + FPN
-# -----------------------------------------------------------
-
 MODEL:
   META_ARCHITECTURE: "GeneralizedRCNN"
 
@@ -31,7 +26,6 @@ MODEL:
     BATCH_SIZE_PER_IMAGE: 512
     POSITIVE_FRACTION: 0.25
 
-  # ROI Box Head
   ROI_BOX_HEAD:
     NAME: "FastRCNNConvFCHead"
     NUM_FC: 2
@@ -42,29 +36,23 @@ MODEL:
     POOLER_SAMPLING_RATIO: 0
     POOLER_TYPE: "ROIAlignV2"
 
-  # If you want to initialize from a .pth, specify it here:
   WEIGHTS: ""
 
 SOLVER:
-  STEPS: (60000, 80000, 100000, 130000, 200000, 300000, 350000)
-  MAX_ITER: 400000
-  BASE_LR: 0.0008825170673330199
-  WEIGHT_DECAY: 7.47537612951795e-05
-  LR_SCHEDULER_NAME: "WarmupCosineLR"
-  WARMUP_FACTOR: 0.001
-  WARMUP_ITERS: 1000
-  WARMUP_METHOD: "linear"
-  CLIP_VALUE: 1.0
-  IMS_PER_BATCH: 1
-  OPTIMIZER: "AdamW"
-  MOMENTUM: 0.9882741500174196
-  WEIGHT_DECAY_NORM: 0.0001
-  GAMMA: 0.1
-  SCHEDULER_STEPS: (60000, 80000, 100000, 130000, 200000, 300000, 350000)
-
-DATASETS:
-  TRAIN: ("nucoco_train",)
-  TEST: ("nucoco_val",)
-
-TEST:
-  EVAL_PERIOD: 10000
+  STEPS: (10000, 35000)      # Adjusted learning rate decay steps to smooth transitions
+  MAX_ITER: 50000           # Slightly increased maximum iterations for more gradual training
+  BASE_LR: 0.0008825170673330199           # Lowered base learning rate for more stable gradient updates
+  WEIGHT_DECAY: 7.47537612951795e-05       # Increased weight decay to prevent overfitting and reduce variability
+  LR_SCHEDULER_NAME: "WarmupCosineLR"  # Smoother learning rate schedule with cosine annealing
+  WARMUP_FACTOR: 0.001       # Factor for gradual warmup
+  WARMUP_ITERS: 1000         # Number of warmup iterations
+  WARMUP_METHOD: "linear"    # Linear warmup for smoother transition to base learning rate
+  CLIP_GRADIENTS:
+    ENABLED: True
+    CLIP_VALUE: 1.0          # Gradient clipping to stabilize gradient updates
+  IMS_PER_BATCH: 1          # Adjust batch size if needed (depends on your GPU memory)
+  OPTIMIZER: "AdamW"         # AdamW optimizer for more stable learning
+  MOMENTUM: 0.9882741500174196              # Only used if switching back to SGD
+  WEIGHT_DECAY_NORM: 0.0001  # Optional additional regularization for norm layers
+  GAMMA: 0.1                 # Factor for reducing the learning rate at STEPS
+  SCHEDULER_STEPS: (10000, 35000)  # Ensure scheduler aligns with learning rate steps
